@@ -1,0 +1,7 @@
+.Rhistory
+.RData
+.RDataTmp
+.Rproj.user
+*_cache/
+Task01_cache/
+Task02_cache/

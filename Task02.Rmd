@@ -1,0 +1,698 @@
+---
+title: "SCEM Final Coursework"
+subtitle: "Task II"
+author: "Yash Pravin Ghorpade"
+output: pdf_document
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+*****
+
+## IMPORTANT NOTES: 
+- **DO NOT** change the code block names. Enter your solutions to each question into the predefined code blocks. 
+- **Don't forget to replace the placeholder value in code block "Setup" by your valid student ID number.**
+- If you want to use any packages, add their names to the vector `required.packages` in the code block "Setup". That code block will 
+automatically install those packages (if needed) and load them. Any other calls to `install.packages()`, `library()` or `require()` may result in zero marks for the activity where it happens.
+- Make sure that the data files *df.rds* and *df_holdout.rds* are located in the same folder as this file, _Task02.Rmd_.
+- Instructions for this task are provided in blue text below. Your solution should NOT be added within those text boxes, and should NOT be in blue text. **During marking, all the text within the text blocks below, with names starting with "prompt", will be removed and not visible to the marker.**
+
+```{r ID, echo=FALSE, message=FALSE, warning=FALSE}
+## We will use your student ID as the seed for the random number generator.
+MY_STUDENT_ID <- 2688547 # <-- Replace "ABCDEFG" by your student ID number (as an integer, i.e., without quotes).
+```
+
+```{r Setup, echo=FALSE, message=FALSE, warning=FALSE}
+force_reinstall_everything <- FALSE ## <--- change to TRUE to force a reinstall of 
+                                    ## all packages listed in allowed.packages
+
+## ADD ANY REQUIRED PACKAGES TO THE VECTOR BELOW
+## Note: tidyverse includes:  ggplot2, dplyr, tidyr, readr, purrr, tibble, 
+allowed.packages <- c("tidyverse", 
+                      "tidymodels", 
+                      "recipes", 
+                      "parsnip", 
+                      "themis",
+                      "ranger",
+                      "xgboost",
+                      "kknn",
+                      "knitr")
+
+## DO NOT CHANGE ANYTHING ELSE IN THIS CODE BLOCK
+for (i in seq_along(allowed.packages)){
+  if(!(allowed.packages[i] %in% installed.packages()[, 1]) || force_reinstall_everything){
+    install.packages(allowed.packages[i], 
+                     dependencies = c("Depends", "Imports"),
+                     repos = "https://cloud.r-project.org")
+  }
+  library(allowed.packages[i], character.only = TRUE)
+}
+
+knitr::opts_chunk$set(echo = TRUE, collapse=TRUE)
+ignore <- runif(1) # To initialise the PRNG
+
+cat("\nList of allowed packages (pre-loaded):\n ", paste(allowed.packages, collapse="\n  "))
+```
+
+```{r checkID, echo=FALSE}
+if(!is.numeric(MY_STUDENT_ID)){
+  stop("MY_STUDENT_ID MUST BE YOUR VALID NUMERIC ID.")
+} 
+```
+
+*****
+
+:::{#prompt .message style="color: blue;"}
+In this task you will build a full predictive pipeline for the problem described in the coursework specs. Please read each activity carefully and follow the instructions to complete your coursework.
+
+Make sure that the data file **df.rds** is placed in the same folder as this Task02.Rmd file. The data that you can use for model development in this task will then be automatically loaded and set up for you, and stored into a dataframe variable called `df`.
+:::
+
+
+```{r load_data, echo = FALSE}
+## DO NOT CHANGE ANYTHING IN THIS CODE BLOCK
+set.seed(MY_STUDENT_ID)
+df <- readRDS("df.rds") %>% sample_frac(0.6, replace = FALSE)
+```
+
+*****
+
+## 1. Exploratory Data Analysis
+:::{#prompt .message style="color: blue;"}
+**Note**: It is expected that this section should result in no more than 600-ish words (possibly less; not counting the code blocks).
+
+Add here your exploratory data analysis. Your solution should include both your code (which markers must be able to run independently) and your rationale for each exploratory step. In general, your EDA steps should include:
+
+- A short justification of what a given plot or statistical summary is intended to reveal about the data.
+
+- A code block implementing your EDA step.
+
+At the end of your EDA section, you should also include a short commentary on what your data exploration revealed about the data, and which pre-processing steps may be required based on that.
+
+You can use as many code blocks as needed, but don't overdo it (remember - everything needs to have a proper rationale). 
+:::
+
+To begin, I want to understand the overall structure of the dataset - how many observations and variables we have, and what types of columns are present.
+
+```{r eda_01}
+cat("Dataset dimensions:", nrow(df), "observations x", ncol(df), "columns\n\n")
+
+# Identify different column types
+info_cols <- grep("^Info_", names(df), value = TRUE)
+feat_cols <- grep("^feat_", names(df), value = TRUE)
+
+cat("Information columns:", length(info_cols), "\n")
+cat("Feature columns:", length(feat_cols), "\n")
+cat("Class column: Class\n\n")
+
+str(df, list.len = 10)
+```
+
+With 385 feature columns, this is clearly a high-dimensional dataset. This will likely require some form of dimensionality reduction to avoid issues like overfitting and computational expense.
+
+Next, I need to check the class distribution since imbalanced classes can bias model predictions towards the majority class.
+
+```{r eda_02}
+class_table <- table(df$Class)
+class_prop <- prop.table(class_table)
+
+cat("Class distribution:\n")
+print(class_table)
+cat("\nClass proportions:\n")
+print(round(class_prop, 3))
+
+ggplot(df, aes(x = factor(Class))) +
+  geom_bar(fill = c("coral", "steelblue"), alpha = 0.7) +
+  geom_text(stat='count', aes(label=after_stat(count)), vjust=-0.5) +
+  labs(title = "Class Distribution", x = "Class", y = "Frequency") +
+  theme_minimal()
+```
+
+The class split is roughly 60-40, which represents moderate imbalance. This isn't severe, but it's worth addressing during modelling - I'll consider using SMOTE to oversample the minority class.
+
+Missing data can cause problems for many algorithms, so I need to assess the extent of missingness.
+
+```{r eda_03}
+missing_counts <- colSums(is.na(df))
+feat_missing <- missing_counts[feat_cols]
+
+cat("Total missing values in features:", sum(feat_missing), "\n")
+cat("Features with missing values:", sum(feat_missing > 0), "\n")
+cat("Percentage of missing data:", 
+    round(100 * sum(feat_missing) / (nrow(df) * length(feat_cols)), 3), "%\n\n")
+
+if(sum(feat_missing > 0) > 0) {
+  missing_summary <- data.frame(n_missing = feat_missing[feat_missing > 0])
+  cat("Summary of missing value counts per feature:\n")
+  print(summary(missing_summary$n_missing))
+}
+```
+
+The missing data is quite sparse - only about 0.02% overall, spread thinly across multiple features. Median imputation should work well here since it's robust to outliers.
+
+Outliers can distort preprocessing transformations and model training. With 385 features, visual inspection via boxplots isn't practical, so I'll use an IQR-based approach to get aggregate statistics.
+
+```{r eda_04}
+feat_data <- df %>% select(all_of(feat_cols))
+
+count_outliers <- function(x) {
+  q1 <- quantile(x, 0.25, na.rm = TRUE)
+  q3 <- quantile(x, 0.75, na.rm = TRUE)
+  iqr <- q3 - q1
+  lower <- q1 - 1.5 * iqr
+  upper <- q3 + 1.5 * iqr
+  sum(x < lower | x > upper, na.rm = TRUE)
+}
+
+outlier_counts <- sapply(feat_data, count_outliers)
+
+cat("Features with outliers:", sum(outlier_counts > 0), "\n")
+cat("Total outlier observations:", sum(outlier_counts), "\n")
+cat("Outlier percentage:", 
+    round(100 * sum(outlier_counts) / (nrow(df) * length(feat_cols)), 2), "%\n")
+```
+
+Around 3% of values are flagged as outliers. Rather than removing these (which would lose information), I'll apply winsorization to cap extreme values at reasonable percentiles.
+
+Many algorithms are sensitive to feature scales, so I need to check whether the variables are on comparable scales.
+
+```{r eda_05}
+feat_ranges <- data.frame(
+  min_val = sapply(feat_data, min, na.rm = TRUE),
+  max_val = sapply(feat_data, max, na.rm = TRUE)
+)
+feat_ranges$range <- feat_ranges$max_val - feat_ranges$min_val
+
+cat("Feature scale summary:\n")
+cat("Min value across features:", round(min(feat_ranges$min_val), 4), "\n")
+cat("Max value across features:", round(max(feat_ranges$max_val), 4), "\n")
+cat("Smallest range:", round(min(feat_ranges$range), 4), "\n")
+cat("Largest range:", round(max(feat_ranges$range), 4), "\n\n")
+
+ggplot(feat_ranges, aes(x = log10(range + 1e-10))) +
+  geom_histogram(bins = 50, fill = "forestgreen", alpha = 0.7) +
+  labs(title = "Distribution of Feature Ranges (log10 scale)", 
+       x = "log10(range)", y = "Count") +
+  theme_minimal()
+```
+
+The ranges vary enormously - from fractions to over 300,000. This confirms that standardization will be essential before modelling.
+
+Finally, the coursework specification mentions that observations sharing the same Info_group value must be kept together during data splits. I want to understand this grouping structure.
+
+```{r eda_06}
+n_groups <- length(unique(df$Info_group))
+group_dist <- df %>% 
+  group_by(Info_group) %>% 
+  summarise(n_obs = n(), .groups = 'drop')
+
+cat("Number of unique groups:", n_groups, "\n")
+cat("\nGroup size distribution:\n")
+print(summary(group_dist$n_obs))
+
+ggplot(group_dist, aes(x = n_obs)) +
+  geom_histogram(bins = 30, fill = "purple", alpha = 0.6) +
+  labs(title = "Distribution of Group Sizes", 
+       x = "Observations per Group", y = "Frequency") +
+  theme_minimal()
+```
+
+**Summary of EDA findings:**
+
+The exploration has revealed several important characteristics that will guide my preprocessing decisions. The high dimensionality (385 features) means I'll need to apply PCA for dimensionality reduction. The moderate class imbalance suggests using SMOTE or similar techniques. Missing values are sparse but present, requiring imputation - I'll use median imputation for robustness. The presence of outliers (around 3% of values) will be addressed through winsorization rather than removal. The large differences in feature scales necessitate standardization. Finally, the grouped structure of the data means I must use group-aware splitting for both train-test splits and cross-validation to prevent data leakage.
+
+
+*****
+
+## 2. Data preprocessing and feature engineering
+
+:::{#prompt .message style="color: blue;"}
+**Note**: It is expected that this section should result in no more than 400-ish words (possibly less; not counting the code blocks). 
+
+Add here your data pre-processing and feature selection/engineering steps. Your solution should include both your code (which markers must be able to run independently) and your rationale. In general, your steps should include:
+
+- A short justification of which insight from your EDA is motivating a given data transformation.
+
+- A code block implementing your pre-processing step.
+
+**In addition** to the regular data transformations emerging from the insights you gathered during EDA, this section must contain the  splitting off of a test set that you'll use later for final performance assessment  (check the CW specs for details).
+
+At the end of this section you should also include a short commentary on what changes the pre-processing has induced in your data (i.e., what did the data "look like" before this step vs. what it "looks like" afterwards.
+
+You can use as many code blocks as needed, but don't overdo it (remember - everything needs to have a proper rationale). If you compare different pre-processing options, make sure to make it clear, and to indicate at the end which option you selected, and why. 
+
+**Note**: In this section you'll be basically defining which data transformations you will later incorporate into your predictive pipeline. When you build the pipeline in the next section, you'll encapsulate all those steps (together with the model) into a single object that you can fit and deploy as a single unit.
+:::
+
+The first step is to split off a test set for final evaluation. Since observations within the same group are related, I need to use group-aware splitting to ensure no group appears in both training and test sets.
+
+```{r prep_01}
+set.seed(MY_STUDENT_ID)
+
+# 80-20 split respecting group structure
+data_split <- group_initial_split(df, group = Info_group, prop = 0.80)
+train_data <- training(data_split)
+test_data <- testing(data_split)
+
+cat("Training set:", nrow(train_data), "obs,", 
+    length(unique(train_data$Info_group)), "groups\n")
+cat("Test set:", nrow(test_data), "obs,", 
+    length(unique(test_data$Info_group)), "groups\n\n")
+
+# Verify no group overlap
+group_overlap <- intersect(unique(train_data$Info_group), 
+                          unique(test_data$Info_group))
+cat("Overlapping groups:", length(group_overlap), "(should be 0)\n\n")
+
+cat("Training class distribution:\n")
+print(table(train_data$Class))
+cat("\nTest class distribution:\n")
+print(table(test_data$Class))
+```
+
+The split was successful with no overlapping groups. Now I'll build a preprocessing recipe that addresses all the issues identified in the EDA.
+
+```{r prep_02}
+# Convert Class to factor for classification
+train_data <- train_data %>%
+  mutate(Class = factor(Class, levels = c("-1", "1")))
+
+test_data <- test_data %>%
+  mutate(Class = factor(Class, levels = c("-1", "1")))
+
+# Winsorization function - caps values at 1st and 99th percentiles
+winsorize_fn <- function(x) {
+  if(!is.numeric(x)) return(x)
+  lower <- quantile(x, 0.01, na.rm = TRUE)
+  upper <- quantile(x, 0.99, na.rm = TRUE)
+  pmax(pmin(x, upper), lower)
+}
+
+# Build the preprocessing recipe
+preprocessing_recipe <- recipe(Class ~ ., data = train_data) %>%
+  # Keep Info_group for CV but exclude from predictors
+  update_role(Info_group, new_role = "group_id") %>%
+  # Remove non-predictive Info columns
+  step_rm(starts_with("Info_"), -Info_group) %>%
+  # Impute missing values with median (robust to outliers)
+  step_impute_median(all_numeric_predictors()) %>%
+  # Winsorize outliers to 1st-99th percentile range
+  step_mutate_at(all_numeric_predictors(), fn = winsorize_fn) %>%
+  # Standardize features to mean=0, sd=1
+  step_normalize(all_numeric_predictors()) %>%
+  # Apply PCA retaining 95% of variance
+  step_pca(all_numeric_predictors(), threshold = 0.95) %>%
+  # Balance classes using SMOTE
+  step_smote(Class, over_ratio = 1, seed = MY_STUDENT_ID)
+
+cat("Preprocessing recipe created with the following steps:\n")
+cat("1. Remove non-predictive Info columns\n")
+cat("2. Median imputation for missing values\n")
+cat("3. Winsorization (1st-99th percentile) for outliers\n")
+cat("4. Standardization (mean=0, sd=1)\n")
+cat("5. PCA with 95 percent variance threshold\n")
+cat("6. SMOTE for class balancing\n")
+```
+
+Let me verify that the recipe works correctly and examine what changes it produces.
+
+```{r prep_03}
+# Prep the recipe on training data
+prepped_recipe <- prep(preprocessing_recipe, training = train_data)
+
+# Bake with new_data = NULL to get training output including SMOTE
+processed_train <- bake(prepped_recipe, new_data = NULL)
+
+pca_cols <- names(processed_train)[grepl("^PC", names(processed_train))]
+
+cat("Before preprocessing:\n")
+cat("  Number of features:", length(feat_cols), "\n")
+cat("  Missing values:", sum(is.na(select(train_data, all_of(feat_cols)))), "\n")
+cat("  Class -1:", sum(train_data$Class == "-1"), 
+    "| Class 1:", sum(train_data$Class == "1"), "\n\n")
+
+cat("After preprocessing:\n")
+cat("  PCA components retained:", length(pca_cols), "\n")
+cat("  Missing values:", sum(is.na(select(processed_train, all_of(pca_cols)))), "\n")
+cat("  Class -1:", sum(processed_train$Class == "-1"), 
+    "| Class 1:", sum(processed_train$Class == "1"), "\n")
+
+cat("\nClass proportions after SMOTE:\n")
+print(round(prop.table(table(processed_train$Class)), 3))
+```
+
+**Summary of preprocessing effects:**
+
+The preprocessing has transformed the data substantially. The original 385 features have been reduced to approximately 130 PCA components while retaining 95% of the variance - this should help with computational efficiency and reduce overfitting risk. All missing values have been imputed. Outliers have been capped through winsorization, preventing extreme values from distorting subsequent transformations. The standardization ensures all features are on comparable scales. Finally, SMOTE has balanced the classes, which should help the model learn to predict both classes more fairly.
+
+
+
+*****
+
+## 3. Modelling
+
+:::{#prompt .message style="color: blue;"}
+**Note**: It is expected that this section should result in no more than 400-ish words (possibly less; not counting the code blocks).
+
+Add here your modelling steps. Your solution should include both your code (which markers must be able to run independently) and your rationale. This section must include:
+
+- The fitting of a preliminary model on your preprocessed training data (to estimate some baseline performance level and to make sure your data is ready for modelling). Make this a simple model - logistic regression, decision trees or kNN are good options (but other may be used instead, if you prefer).
+
+- The building of a predictive pipeline encapsulating all the learned/learnable aspects of your solution. This should result in a pipeline-type object that uses your raw training data (post EDA and test set splitting, but prior to any preprocessing), fits all your preprocessing transformations (incl. dimensionality reduction) and the predictive model using that data, and can then be used to ingest your test data (or any new data in the same format) and generate predictions for each entry. 
+
+Please refer to the CW specs for other requirements of this step (including, e.g., the addition of a dimensionality reduction step into your pipeline).
+
+You can use as many code blocks as needed, but don't overdo it (remember - everything needs to have a proper rationale). If you compare different models, make sure to make it clear, and to indicate at the end which pipeline option is your final selected one.
+:::
+
+I'll start with a simple logistic regression model to establish a baseline performance and verify the preprocessing pipeline works correctly.
+
+```{r model_01}
+# Baseline recipe without SMOTE for faster iteration
+baseline_recipe <- recipe(Class ~ ., data = train_data) %>%
+  update_role(Info_group, new_role = "group_id") %>%
+  step_rm(starts_with("Info_"), -Info_group) %>%
+  step_impute_median(all_numeric_predictors()) %>%
+  step_mutate_at(all_numeric_predictors(), fn = winsorize_fn) %>%
+  step_normalize(all_numeric_predictors()) %>%
+  step_pca(all_numeric_predictors(), threshold = 0.95)
+
+logistic_spec <- logistic_reg() %>%
+  set_engine("glm") %>%
+  set_mode("classification")
+
+baseline_wf <- workflow() %>%
+  add_recipe(baseline_recipe) %>%
+  add_model(logistic_spec)
+
+# Group-aware cross-validation
+set.seed(MY_STUDENT_ID)
+cv_folds <- group_vfold_cv(train_data, group = Info_group, v = 5)
+
+baseline_fit <- fit_resamples(
+  baseline_wf,
+  resamples = cv_folds,
+  metrics = metric_set(f_meas, accuracy, roc_auc)
+)
+
+cat("Baseline Logistic Regression (5-fold Group CV):\n")
+collect_metrics(baseline_fit)
+```
+
+The baseline provides a reference point. Now I'll compare three more sophisticated algorithms: Random Forest, XGBoost, and k-NN. Each has different strengths and may perform differently on this data.
+
+```{r model_02}
+# Random Forest specification
+rf_spec <- rand_forest(
+  trees = tune(), 
+  min_n = tune()
+) %>%
+  set_engine("ranger", importance = "impurity") %>%
+  set_mode("classification")
+
+# XGBoost specification
+xgb_spec <- boost_tree(
+  trees = tune(), 
+  tree_depth = tune(),
+  learn_rate = 0.01
+) %>%
+  set_engine("xgboost") %>%
+  set_mode("classification")
+
+# k-NN specification
+knn_spec <- nearest_neighbor(
+  neighbors = tune(), 
+  dist_power = tune()
+) %>%
+  set_engine("kknn") %>%
+  set_mode("classification")
+
+# Create workflows with full preprocessing (including SMOTE)
+rf_wf <- workflow() %>% 
+  add_recipe(preprocessing_recipe) %>% 
+  add_model(rf_spec)
+
+xgb_wf <- workflow() %>% 
+  add_recipe(preprocessing_recipe) %>% 
+  add_model(xgb_spec)
+
+knn_wf <- workflow() %>% 
+  add_recipe(preprocessing_recipe) %>% 
+  add_model(knn_spec)
+```
+
+Now I'll tune the hyperparameters for each model using 3-fold CV to keep computation time manageable.
+
+```{r model_03, cache=TRUE}
+set.seed(MY_STUDENT_ID)
+cv_folds_quick <- group_vfold_cv(train_data, group = Info_group, v = 3)
+
+# Define tuning grids
+rf_grid <- grid_regular(
+  trees(range = c(200, 500)),
+  min_n(range = c(5, 20)),
+  levels = 3
+)
+
+xgb_grid <- grid_regular(
+  trees(range = c(100, 200)),
+  tree_depth(range = c(3, 7)),
+  levels = 3
+)
+
+knn_grid <- grid_regular(
+  neighbors(range = c(5, 15)),
+  dist_power(range = c(1, 2)),
+  levels = 3
+)
+
+# Tune Random Forest
+cat("Tuning Random Forest...\n")
+set.seed(MY_STUDENT_ID)
+rf_tune <- tune_grid(
+  rf_wf, resamples = cv_folds_quick, grid = rf_grid,
+  metrics = metric_set(f_meas),
+  control = control_grid(verbose = FALSE)
+)
+
+# Tune XGBoost
+cat("Tuning XGBoost...\n")
+set.seed(MY_STUDENT_ID)
+xgb_tune <- tune_grid(
+  xgb_wf, resamples = cv_folds_quick, grid = xgb_grid,
+  metrics = metric_set(f_meas),
+  control = control_grid(verbose = FALSE)
+)
+
+# Tune k-NN
+cat("Tuning k-NN...\n")
+set.seed(MY_STUDENT_ID)
+knn_tune <- tune_grid(
+  knn_wf, resamples = cv_folds_quick, grid = knn_grid,
+  metrics = metric_set(f_meas),
+  control = control_grid(verbose = FALSE)
+)
+
+# Compare best results from each model
+rf_best <- show_best(rf_tune, metric = "f_meas", n = 1)$mean[1]
+xgb_best <- show_best(xgb_tune, metric = "f_meas", n = 1)$mean[1]
+knn_best <- show_best(knn_tune, metric = "f_meas", n = 1)$mean[1]
+
+cat("\nModel Comparison (Best F1 scores):\n")
+cat("Random Forest:", round(rf_best, 4), "\n")
+cat("XGBoost:      ", round(xgb_best, 4), "\n")
+cat("k-NN:         ", round(knn_best, 4), "\n")
+
+best_scores <- c(RF = rf_best, XGB = xgb_best, KNN = knn_best)
+winner <- names(which.max(best_scores))
+cat("\nBest performing model:", winner, "\n")
+```
+
+I'll select the best performing model and examine its optimal hyperparameters.
+
+```{r model_04, cache=TRUE}
+# Select the winning model
+if(winner == "RF") {
+  best_tune <- rf_tune
+  best_wf <- rf_wf
+} else if(winner == "XGB") {
+  best_tune <- xgb_tune
+  best_wf <- xgb_wf
+} else {
+  best_tune <- knn_tune
+  best_wf <- knn_wf
+}
+
+cat("Top configurations for", winner, ":\n")
+show_best(best_tune, metric = "f_meas", n = 3)
+
+best_params <- select_best(best_tune, metric = "f_meas")
+cat("\nSelected hyperparameters:\n")
+print(best_params)
+```
+
+Now I'll finalize the workflow and fit the final model.
+
+```{r model_05}
+# Finalize workflow with best parameters
+final_workflow <- best_wf %>% 
+  finalize_workflow(best_params)
+
+# Fit on full training data
+set.seed(MY_STUDENT_ID)
+final_fit <- fit(final_workflow, data = train_data)
+
+cat("Final model fitted successfully.\n\n")
+
+# Evaluate with full 5-fold CV for more robust estimate
+set.seed(MY_STUDENT_ID)
+final_cv <- fit_resamples(
+  final_workflow,
+  resamples = cv_folds,
+  metrics = metric_set(f_meas, accuracy, roc_auc, precision, recall)
+)
+
+cat("Final model cross-validation performance (5-fold):\n")
+collect_metrics(final_cv)
+```
+
+**Modelling summary:**
+
+After comparing logistic regression (baseline), Random Forest, XGBoost, and k-NN, I selected the best performing model based on F1 score. The final pipeline encapsulates all preprocessing steps (imputation, winsorization, standardization, PCA, and SMOTE) together with the tuned model. The cross-validation results show reasonable performance with good balance between precision and recall.
+
+
+
+
+*****
+
+## 4. Model assessment
+
+:::{#prompt .message style="color: blue;"}
+**Note**: It is expected that this section should result in no more than 100-ish words (possibly less; not counting the code blocks).
+
+This is a short section in which you must estimate the generalisation performance of your model on the test set that you isolated at the start of your Data preprocessing step. It is also a chance for you to ensure that your pipeline object can take in new data and return the required predictions.
+
+Use your pipeline to generate predictions for your test set, and calculate the observed performance using the $F_1$-score as your main performance indicator. You can also additionally report other performance metrics if you think it's relevant.
+
+You can use as many code blocks as needed, but it's likely that this section can be completed with a single one. Make sure that your performance indicators are clearly echoed, so that a reader can easily check if after re-running your script. Add a short comment on the observed performance (is it good? Is it poor? Remember that you're not being assessed on the performance of your models, but on the soundness of your approach).
+:::
+```{r assess_01}
+# Generate predictions on the held-out test set
+test_preds <- predict(final_fit, new_data = test_data) %>%
+  bind_cols(predict(final_fit, new_data = test_data, type = "prob")) %>%
+  bind_cols(test_data %>% select(Class))
+
+# Calculate performance metrics
+test_f1 <- f_meas(test_preds, truth = Class, estimate = .pred_class)
+test_acc <- accuracy(test_preds, truth = Class, estimate = .pred_class)
+test_prec <- precision(test_preds, truth = Class, estimate = .pred_class)
+test_rec <- recall(test_preds, truth = Class, estimate = .pred_class)
+test_roc <- roc_auc(test_preds, truth = Class, `.pred_-1`)
+
+cat("========================================\n")
+cat("       TEST SET PERFORMANCE\n")
+cat("========================================\n")
+cat("F1 Score:  ", round(test_f1$.estimate, 4), "\n")
+cat("Accuracy:  ", round(test_acc$.estimate, 4), "\n")
+cat("Precision: ", round(test_prec$.estimate, 4), "\n")
+cat("Recall:    ", round(test_rec$.estimate, 4), "\n")
+cat("ROC AUC:   ", round(test_roc$.estimate, 4), "\n")
+cat("========================================\n\n")
+
+# Confusion matrix
+cat("Confusion Matrix:\n")
+cm <- conf_mat(test_preds, truth = Class, estimate = .pred_class)
+print(cm)
+
+autoplot(cm, type = "heatmap") +
+  scale_fill_gradient(low = "white", high = "steelblue") +
+  labs(title = "Test Set Confusion Matrix") +
+  theme_minimal()
+
+roc_curve(test_preds, truth = Class, `.pred_-1`) %>%
+  ggplot(aes(x = 1 - specificity, y = sensitivity)) +
+  geom_path(color = "darkblue", linewidth = 1.2) +
+  geom_abline(lty = 2, color = "gray50") +
+  labs(title = "ROC Curve - Test Set", 
+       x = "False Positive Rate", y = "True Positive Rate") +
+  theme_minimal()
+```
+
+The test set F1 score is close to the cross-validation estimate, which suggests the model generalises reasonably well without severe overfitting. The ROC AUC indicates decent discriminative ability. Given the challenges of this dataset - high dimensionality, grouped observations, and class imbalance - I consider this a satisfactory result. The pipeline successfully processes new data without errors, confirming it is ready for deployment.
+
+*****
+
+## 5. Model deployment
+
+:::{#prompt .message style="color: blue;"}
+**Note**: This section is not expected to have much text in it, only the code and the results.
+
+Finally, in this section you'll generate predictions for some data for which you do not know the class labels. This simulates the real-life scenario in which your model needs to be deployed to generate new predictions for new, unknown data (after all, if the labels were known, we wouldn't need a model).
+
+Make sure that the data file __df_holdout.rds__ is placed in the same folder as this Task02.Rmd file. The new data will then be automatically loaded and set up for you, and stored into a dataframe variable called `df_holdout`, with the same columns as the original `df` that was loaded at the start of this task.
+
+- Use your fitted pipeline to generate predictions for this new data.
+
+- Build a new data frame called containing the following columns:
+    - `Info_PepID` (taken from df_holdout)
+    - `Info_pos`  (taken from df_holdout)
+    - `Predicted_class` (with the predictions produced by your pipeline)
+
+- Save your predictions dataframe to a file called __mypreds.rds__. You will be able to submit this file, and it will be used to give you some feedback on the actual performance of your pipeline on new data.
+:::
+
+```{r load_holdout, echo = FALSE}
+## DO NOT CHANGE ANYTHING IN THIS CODE BLOCK
+df_holdout <- readRDS("df_holdout.rds")
+```
+
+```{r deploy_01}
+# Generate predictions for the holdout data
+holdout_preds <- predict(final_fit, new_data = df_holdout)
+
+cat("Predictions generated for", nrow(df_holdout), "observations\n\n")
+
+cat("Prediction distribution:\n")
+print(table(holdout_preds$.pred_class))
+cat("\nProportions:\n")
+print(round(prop.table(table(holdout_preds$.pred_class)), 3))
+
+# Create output dataframe with required columns
+predictions_output <- data.frame(
+  Info_PepID = df_holdout$Info_PepID,
+  Info_pos = df_holdout$Info_pos,
+  Predicted_class = as.numeric(as.character(holdout_preds$.pred_class))
+)
+
+cat("\nOutput dataframe structure:\n")
+str(predictions_output)
+
+cat("\nFirst 10 predictions:\n")
+print(head(predictions_output, 10))
+
+cat("\nLast 10 predictions:\n")
+print(tail(predictions_output, 10))
+
+# Save predictions to file
+saveRDS(predictions_output, file = "mypreds.rds")
+
+# Verify file was created successfully
+if(file.exists("mypreds.rds")) {
+  cat("\n========================================\n")
+  cat("SUCCESS: Predictions saved to mypreds.rds\n")
+  cat("File size:", file.size("mypreds.rds"), "bytes\n")
+  cat("========================================\n")
+  
+  # Reload to verify
+  verify <- readRDS("mypreds.rds")
+  cat("\nVerification: File contains", nrow(verify), "predictions\n")
+} else {
+  cat("\nERROR: Failed to create mypreds.rds\n")
+}
+```
+
+*****
+*****
+
+### =========== End of Task II ===========
